@@ -19,15 +19,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
-import android.util.Log;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.fragment.app.FragmentActivity;
 
 public class ActivityTest  extends FragmentActivity {
-    private static final int OPEN_DIRECTORY_REQUEST_CODE = 1;
     private static final int num_downloads = 10;
 
     ListView simpleList;
+    private ActivityResultLauncher<Intent> filePickerLauncher;
 
     public class Item {
         private String itemName;
@@ -103,6 +104,17 @@ public class ActivityTest  extends FragmentActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        filePickerLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(),
+                result -> {
+                    if (result.getResultCode() == RESULT_OK
+                            && result.getData() != null
+                            && result.getData().getData() != null) {
+                        Uri uri = result.getData().getData();
+                        Log.i("TAG", "Uri: " + uri);
+                        LoadUri(uri);
+                    }
+                });
         setContentView(R.layout.activity_test);
 
         simpleList = (ListView)findViewById(R.id.download_list_view);
@@ -122,24 +134,12 @@ public class ActivityTest  extends FragmentActivity {
                 Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("*/*");
-                startActivityForResult(Intent.createChooser(intent, "Pick a file"), OPEN_DIRECTORY_REQUEST_CODE);
+                filePickerLauncher.launch(Intent.createChooser(intent, "Pick a file"));
             }
         });
 
         //Uri uri = Uri.parse("content://com.aguaviva.android.sftpstorageprovider.documents/document/xchip%2FDocuments%2FIMG_20231208_184425_hdr.jpg");
         //LoadUri(uri);
-    }
-
-    public void onActivityResult(int requestCode, int resultCode,Intent resultData) {
-        super.onActivityResult(requestCode, resultCode, resultData);
-
-        if (requestCode == OPEN_DIRECTORY_REQUEST_CODE /*&& resultCode ==this.RESULT_OK*/) {
-            if (resultData != null) {
-                final Uri uri = resultData.getData();
-                Log.i("TAG", "Uri: " + uri.toString());
-                LoadUri(uri);
-            }
-        }
     }
 
     private void LoadUri(Uri uri) {
@@ -151,7 +151,8 @@ public class ActivityTest  extends FragmentActivity {
                     try {
                         writeFileContent(finalI, uri, "out_" + String.valueOf(finalI));
                     } catch (IOException e) {
-                        throw new RuntimeException(e);
+                        android.util.Log.e("ActivityTest",
+                                "Unable to create test file " + finalI, e);
                     }
                 }
             }.start();

@@ -10,6 +10,7 @@ package com.aguaviva.android.sftpstorageprovider;
     import android.content.IntentFilter;
     import android.database.Cursor;
     import android.net.Uri;
+    import android.os.Build;
     import android.os.Bundle;
     import android.os.ParcelFileDescriptor;
     import android.provider.OpenableColumns;
@@ -56,19 +57,36 @@ public class ActivityShareReceiver extends FragmentActivity {
         if (Intent.ACTION_SEND.equals(action))
         {
             imageUriList = new ArrayList<>();
-            Uri fileUri = getIntent().getParcelableExtra(Intent.EXTRA_STREAM);
+            Uri fileUri = getStreamUri(getIntent());
             imageUriList.add(fileUri);
             sendFileList(imageUriList);
         }
         else if (Intent.ACTION_SEND_MULTIPLE.equals(action))
         {
-            imageUriList = getIntent().getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            imageUriList = getStreamUriList(getIntent());
             sendFileList(imageUriList);
         }
+
         else
         {
             return;
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private Uri getStreamUri(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class);
+        }
+        return intent.getParcelableExtra(Intent.EXTRA_STREAM);
+    }
+
+    @SuppressWarnings("deprecation")
+    private ArrayList<Uri> getStreamUriList(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class);
+        }
+        return intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
     }
 
     public String getFileName(Uri uri) {

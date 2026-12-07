@@ -48,15 +48,16 @@ List<String> dirs = [
 android {
 
     compileSdkVersion 34
-    ndkVersion = '21.4.7075529'
+    ndkVersion = '26.1.10909125'
 
     defaultConfig {
-        minSdkVersion 19
+        minSdkVersion 21
         targetSdkVersion 34
 
         externalNativeBuild {
             cmake {
                 arguments '-DANDROID_STL=c++_static'
+                targets 'ssh2_bindings'
             }
         }
         ndk {
@@ -87,13 +88,21 @@ android {
                 res.srcDirs "src/${dir}/res"
             }
         }
+
         androidTest.setRoot('tests')
         androidTest.java.srcDirs = ['tests/src']
 
     }
+
     externalNativeBuild {
         cmake {
             path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
         }
     }
+
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs += ['-Xlint:deprecation']
 }

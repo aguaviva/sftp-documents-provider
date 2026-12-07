@@ -57,16 +57,16 @@ public class StorageProviderFragment extends Fragment {
         if (item.getItemId() == R.id.sample_action) {
             toggleLogin();
             item.setTitle(mLoggedIn ? R.string.log_out : R.string.log_in);
-            getActivity().getContentResolver().notifyChange(DocumentsContract.buildRootsUri(AUTHORITY), null, false);
+            getActivity().getContentResolver().notifyChange(DocumentsContract.buildRootsUri(AUTHORITY), null);
         } else if (item.getItemId() == R.id.show_keys_manager) {
             Intent myIntent = new Intent(getActivity(), ActivityListKeys.class);
             myIntent.putExtra("connection_name", "");
-            startActivityForResult(myIntent, 0);
+            startActivity(myIntent);
         } else if (item.getItemId() == R.id.show_test_activity) {
             //Intent myIntent = new Intent(getActivity(), ActivityTest.class);
             Intent myIntent = new Intent(getActivity(), ActivityNetworkGraph.class);
             myIntent.putExtra("connection_name", "");
-            startActivityForResult(myIntent, 0);
+            startActivity(myIntent);
         }
 
         return true;

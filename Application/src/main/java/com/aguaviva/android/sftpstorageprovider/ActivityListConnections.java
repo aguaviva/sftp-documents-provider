@@ -55,6 +55,11 @@ public class ActivityListConnections extends FragmentActivity {
         }
 
         helpers.Init(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
         rebuildConnectionsList();
     }
 
@@ -69,7 +74,7 @@ public class ActivityListConnections extends FragmentActivity {
                 {
                     Intent myIntent = new Intent(ActivityListConnections.this, ActivityFormConnection.class);
                     myIntent.putExtra("connection_name", "");
-                    startActivityForResult(myIntent, 0);
+                    startActivity(myIntent);
                 }
             }
         });
@@ -82,7 +87,7 @@ public class ActivityListConnections extends FragmentActivity {
                 } else {
                     myIntent.putExtra("connection_name", ((TextView) parent).getText().toString());
                 }
-                startActivityForResult(myIntent, 0);
+                startActivity(myIntent);
                 return true;
             }
         });
@@ -93,11 +98,6 @@ public class ActivityListConnections extends FragmentActivity {
     public boolean onCreateOptionsMenu(Menu menu) {
         getMenuInflater().inflate(R.menu.main, menu);
         return true;
-    }
-
-    public void onActivityResult(int requestCode, int resultCode,Intent resultData) {
-        super.onActivityResult(requestCode, resultCode, resultData);
-        rebuildConnectionsList();
     }
 
 }

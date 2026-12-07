@@ -69,6 +69,9 @@ public class helpers {
 
     static public File[] getFiles(String dir, String pattern) {
         File directory = new File(filesDir, dir);
+        if (!directory.isDirectory()) {
+            return new File[0];
+        }
         final Pattern mPattern = Pattern.compile(pattern);
         FileFilter fileFilter = new FileFilter() {
             @Override
@@ -86,10 +89,10 @@ public class helpers {
         return getFiles(keysDir, "^.*\\.(?!pub$)[^.]+$");
     }
 
-    static public void saveKeys(String keyname, String pubKeyFilename, String privKeyFilename) throws IOException {
+    static public void saveKeys(String keyname, String privKeyFilename) throws IOException {
+        SSHKeyValidator.validate(privKeyFilename);
         String filename = keysDir + "/" + keyname;
         helpers.saveString(filename, privKeyFilename);
-        helpers.saveString(filename + ".pub", pubKeyFilename);
     }
 
     static public void deleteKeys(String keyname) {
@@ -100,16 +103,8 @@ public class helpers {
         filePub.delete();
     }
 
-    public static String GetPublicKeyPath(String keyname) {
-        return keysDir + "/" + keyname + ".pub";
-    }
-
     static String GetPrivateKeyPath(String keyname) {
         return keysDir + "/" + keyname;
-    }
-
-    public static String loadPublicKey(String keyname) throws IOException {
-        return helpers.loadString(GetPublicKeyPath(keyname));
     }
 
     public static String loadPrivateKey(String keyname) throws IOException {
@@ -146,11 +141,14 @@ public class helpers {
         saveConnectionString(connectionName, connection.toJsonString());
     }
 
-    static public String GetPublicKeyFilename(String keyname){
-        return filesDir + GetPublicKeyPath(keyname);
-    }
-
     static public String GetPrivateKeyFilename(String keyname){
         return filesDir + GetPrivateKeyPath(keyname);
+    }
+
+    public static String GetPublicKeyFilename(String keyname) throws IOException {
+        String publicKey = SSHKeyValidator.deriveOpenSshPublicKey(loadPrivateKey(keyname));
+        String publicKeyPath = GetPrivateKeyPath(keyname) + ".pub";
+        saveString(publicKeyPath, publicKey + "\n");
+        return GetPrivateKeyFilename(keyname) + ".pub";
     }
 }

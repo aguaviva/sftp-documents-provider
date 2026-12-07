@@ -24,5 +24,8 @@
     <string name="remove">Remove</string>
     <string name="check_connection">Check connection</string>
     <string name="public_key">Public key</string>
+    <string name="sftp_connecting">Connecting to SFTP server...</string>
+    <string name="folder_reading">Reading folder contents...</string>
+    <string name="folder_reading_count">Reading folder contents... %1$d items read</string>
 
 </resources>

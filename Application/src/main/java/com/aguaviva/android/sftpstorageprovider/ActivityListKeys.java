@@ -20,6 +20,11 @@ public class ActivityListKeys extends FragmentActivity {
         setContentView(R.layout.activity_key_manager);
 
         simpleList = (ListView) findViewById(R.id.listKeys);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
         rebuildKeysList();
     }
 
@@ -33,7 +38,7 @@ public class ActivityListKeys extends FragmentActivity {
                 {
                     Intent myIntent = new Intent(ActivityListKeys.this, ActivityFormKey.class);
                     myIntent.putExtra("key_name", "");
-                    startActivityForResult(myIntent,0);
+                    startActivity(myIntent);
                 } else {
                     adapterView.setSelection(pos);
                 }
@@ -50,16 +55,10 @@ public class ActivityListKeys extends FragmentActivity {
                 else {
                     myIntent.putExtra("key_name", ((TextView) parent).getText().toString());
                 }
-                startActivityForResult(myIntent,0);
+                startActivity(myIntent);
                 return true;
             }
         });
-    }
-
-    @Override
-    public void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        rebuildKeysList();
     }
 
 }

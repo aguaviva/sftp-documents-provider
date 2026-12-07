@@ -50,6 +50,9 @@ public class SftpProxyFileDescriptorCallback extends ProxyFileDescriptorCallback
 
     @Override
     public int onRead(long offset, int size, byte[] data) throws ErrnoException {
+        if (offset < 0 || size < 0 || size > data.length) {
+            throw new ErrnoException("I/O", OsConstants.EINVAL);
+        }
         //final ByteBuffer buffer = mBufferPool.obtainBuffer();
         int bytes_read = 0;
 
@@ -81,6 +84,9 @@ public class SftpProxyFileDescriptorCallback extends ProxyFileDescriptorCallback
 
     @Override
     public int onWrite(long offset, int size, byte[] data) throws ErrnoException {
+        if (offset < 0 || size < 0 || size > data.length) {
+            throw new ErrnoException("I/O", OsConstants.EINVAL);
+        }
         int bytes_write = 0;
 
         try {
@@ -94,17 +100,23 @@ public class SftpProxyFileDescriptorCallback extends ProxyFileDescriptorCallback
 
     @Override
     public void onFsync() throws ErrnoException {
-        // Nothing to do
+        try {
+            mFile.sync();
+        } catch (IOException e) {
+            throwErrnoException(e);
+        }
     }
 
     @Override
     public void onRelease() {
         try {
             mFile.close();
-            if (listener != null)
-                listener.close();
         } catch (IOException e) {
             Log.e(TAG, "Failed to close file", e);
+        } finally {
+            if (listener != null) {
+                listener.close();
+            }
         }
     }
 

@@ -306,21 +306,21 @@ extern "C" JNIEXPORT jint JNICALL  Java_com_aguaviva_android_libssh2_Ssh2_sessio
     }
 
     LIBSSH2_SESSION *session = s.m_pSession;
-    libssh2_socket_t sock = s.m_sock;
 
     const char *username = env->GetStringUTFChars(jusername, NULL);
     const char *pubkey = env->GetStringUTFChars(jpubkey, NULL);
     const char *privkey = env->GetStringUTFChars(jprivkey, NULL);
     const char *passphrase = env->GetStringUTFChars(jpassphrase, NULL);
 
-    char *pList = libssh2_userauth_list(session, username, strlen(username));
-    //LOGI("libssh2_userauth_list %s", pList);
-
-    int res = libssh2_userauth_publickey_fromfile(session,
-                                                    username,
-                                                    pubkey,
-                                                    privkey,
-                                                    passphrase);
+    int res;
+    {
+        MyMutex m(&mutex_session);
+        res = libssh2_userauth_publickey_fromfile(session,
+                                                  username,
+                                                  pubkey,
+                                                  privkey,
+                                                  passphrase);
+    }
 
     env->ReleaseStringUTFChars(jusername, username);
     env->ReleaseStringUTFChars(jpubkey, pubkey);
@@ -330,6 +330,27 @@ extern "C" JNIEXPORT jint JNICALL  Java_com_aguaviva_android_libssh2_Ssh2_sessio
     return res;
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_aguaviva_android_libssh2_Ssh2_session_1auth_1methods(
+        JNIEnv *env, jclass obj, jint session_id, jstring jusername) {
+    Ssh2_session s;
+    if (database_sessions.get(session_id, &s) == false) {
+        return nullptr;
+    }
+
+    const char *username = env->GetStringUTFChars(jusername, NULL);
+    jstring result = nullptr;
+    {
+        MyMutex m(&mutex_session);
+        char *methods = libssh2_userauth_list(s.m_pSession, username, strlen(username));
+        if (methods != nullptr) {
+            result = env->NewStringUTF(methods);
+        }
+    }
+    env->ReleaseStringUTFChars(jusername, username);
+    return result;
+}
+
 extern "C" JNIEXPORT jstring JNICALL  Java_com_aguaviva_android_libssh2_Ssh2_session_1last_1error(JNIEnv * env, jclass obj, int session_id) {
 
     Ssh2_session s;
@@ -337,8 +358,11 @@ extern "C" JNIEXPORT jstring JNICALL  Java_com_aguaviva_android_libssh2_Ssh2_ses
         return env->NewStringUTF("Unknown session");
     }
 
-    char *pBuff;
-    libssh2_session_last_error(s.m_pSession, &pBuff, NULL, 0);
+    char *pBuff = NULL;
+    int errorLength = libssh2_session_last_error(s.m_pSession, &pBuff, NULL, 0);
+    if (errorLength <= 0 || pBuff == NULL) {
+        return env->NewStringUTF("");
+    }
     return env->NewStringUTF(pBuff);
 }
 
@@ -614,54 +638,59 @@ extern "C" JNIEXPORT int JNICALL  Java_com_aguaviva_android_libssh2_Ssh2_closedi
 extern "C" JNIEXPORT jstring JNICALL  Java_com_aguaviva_android_libssh2_Ssh2_readdir(JNIEnv * env, jclass obj, int sftp_handle_id) {
     LIBSSH2_SFTP_HANDLE *sftp_handle;
     if (database_sft_handle.get(sftp_handle_id, &sftp_handle) == false) {
-        return env->NewStringUTF("");
+        return nullptr;
     }
 
-    char shortentry[512];
-    char longentry[512];
-    LIBSSH2_SFTP_ATTRIBUTES attrs;
-
-    /* loop until we fail */
-    int res = libssh2_sftp_readdir_ex(sftp_handle, shortentry, sizeof(shortentry),
+    char shortentry[1024] = {};
+    char longentry[2048] = {};
+    LIBSSH2_SFTP_ATTRIBUTES attrs = {};
+    int res;
+    {
+        MyMutex m(&mutex_session);
+        res = libssh2_sftp_readdir_ex(sftp_handle, shortentry, sizeof(shortentry),
                                      longentry, sizeof(longentry), &attrs);
+    }
     if (res > 0) {
-        /* rc is the length of the file name in the mem
-           buffer */
-
-        if (LIBSSH2_SFTP_S_ISDIR(attrs.permissions))
-            longentry[0]='d';
-
-        if (attrs.permissions & LIBSSH2_SFTP_S_IRUSR)
-            longentry[1]='r';
-        if (attrs.permissions & LIBSSH2_SFTP_S_IWUSR)
-            longentry[2]='w';
-        if (attrs.permissions & LIBSSH2_SFTP_S_IXUSR)
-            longentry[3]='x';
-
-        if (attrs.permissions & LIBSSH2_SFTP_S_IRGRP)
-            longentry[4]='r';
-        if (attrs.permissions & LIBSSH2_SFTP_S_IWGRP)
-            longentry[5]='w';
-        if (attrs.permissions & LIBSSH2_SFTP_S_IXGRP)
-            longentry[6]='x';
-
-
-        if (attrs.permissions & LIBSSH2_SFTP_S_IROTH)
-            longentry[7]='r';
-        if (attrs.permissions & LIBSSH2_SFTP_S_IWOTH)
-            longentry[8]='w';
-        if (attrs.permissions & LIBSSH2_SFTP_S_IXOTH)
-            longentry[9]='x';
-
+        if (res >= static_cast<int>(sizeof(shortentry)))
+            return nullptr;
+        shortentry[res] = '\0';
+        memset(longentry, '-', 10);
+        if (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) {
+            if (LIBSSH2_SFTP_S_ISDIR(attrs.permissions))
+                longentry[0] = 'd';
+            else if (LIBSSH2_SFTP_S_ISLNK(attrs.permissions))
+                longentry[0] = 'l';
+            if (attrs.permissions & LIBSSH2_SFTP_S_IRUSR)
+                longentry[1] = 'r';
+            if (attrs.permissions & LIBSSH2_SFTP_S_IWUSR)
+                longentry[2] = 'w';
+            if (attrs.permissions & LIBSSH2_SFTP_S_IXUSR)
+                longentry[3] = 'x';
+            if (attrs.permissions & LIBSSH2_SFTP_S_IRGRP)
+                longentry[4] = 'r';
+            if (attrs.permissions & LIBSSH2_SFTP_S_IWGRP)
+                longentry[5] = 'w';
+            if (attrs.permissions & LIBSSH2_SFTP_S_IXGRP)
+                longentry[6] = 'x';
+            if (attrs.permissions & LIBSSH2_SFTP_S_IROTH)
+                longentry[7] = 'r';
+            if (attrs.permissions & LIBSSH2_SFTP_S_IWOTH)
+                longentry[8] = 'w';
+            if (attrs.permissions & LIBSSH2_SFTP_S_IXOTH)
+                longentry[9] = 'x';
+        }
         longentry[10]=' ';
-
-        sprintf(&longentry[11],"%ld %llu %s", attrs.mtime, attrs.filesize, shortentry);
-
-        printf("%s\n", longentry);
+        int written = snprintf(&longentry[11], sizeof(longentry) - 11, "%lu %llu %s",
+                static_cast<unsigned long>(
+                        (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ? attrs.mtime : 0),
+                static_cast<unsigned long long>(
+                        (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) ? attrs.filesize : 0),
+                shortentry);
+        if (written < 0 || written >= static_cast<int>(sizeof(longentry) - 11))
+            return nullptr;
         return env->NewStringUTF(longentry);
     }
-
-    return env->NewStringUTF("");
+    return res == 0 ? env->NewStringUTF("") : nullptr;
 }
 
 
@@ -700,6 +729,17 @@ extern "C" JNIEXPORT int JNICALL  Java_com_aguaviva_android_libssh2_Ssh2_closefi
 
     database_sft_handle.del(sftp_handle_id);
     return res;
+}
+
+extern "C" JNIEXPORT int JNICALL Java_com_aguaviva_android_libssh2_Ssh2_fsyncfile(
+        JNIEnv *env, jclass obj, jint sftp_handle_id) {
+    LIBSSH2_SFTP_HANDLE *sftp_handle;
+    if (database_sft_handle.get(sftp_handle_id, &sftp_handle) == false) {
+        return -1;
+    }
+
+    MyMutex m(&mutex_session);
+    return libssh2_sftp_fsync(sftp_handle);
 }
 
 extern "C" JNIEXPORT int JNICALL  Java_com_aguaviva_android_libssh2_Ssh2_seekfile(JNIEnv * env, jclass obj, int sftp_handle_id, jlong offset) {

@@ -1,0 +1,3 @@
+[submodule "Application/src/main/cpp/libssh2-src"]
+	path = Application/src/main/cpp/libssh2-src
+	url = https://github.com/libssh2/libssh2.git

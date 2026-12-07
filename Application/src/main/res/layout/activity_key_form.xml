@@ -21,31 +21,6 @@
         android:typeface="monospace" />
 
     <TextView
-        android:id="@+id/textView5"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="Public key" />
-
-    <ScrollView
-        android:id="@+id/scrollView1"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:layout_weight="1">
-        <EditText
-            android:id="@+id/editTextPublicKey"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:ems="10"
-            android:inputType="textMultiLine"
-            android:scrollHorizontally="true"
-            android:gravity="top|left"
-            android:text=""
-            android:typeface="monospace"
-            android:textSize="16dp"
-            />
-    </ScrollView>
-
-    <TextView
         android:id="@+id/textView6"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -54,7 +29,7 @@
     <ScrollView
         android:id="@+id/scrollView2"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
+        android:layout_height="0dp"
         android:layout_weight="1">
 
         <EditText
@@ -62,7 +37,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:ems="10"
-            android:hint="Note:OpenSSH keys not supported"
+            android:hint="Unencrypted RSA PEM private key"
             android:singleLine="false"
             android:gravity="top|left"
             android:inputType="textMultiLine"

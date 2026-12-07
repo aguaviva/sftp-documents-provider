@@ -15,7 +15,6 @@ import java.io.IOException;
 
 public class ActivityFormKey extends FragmentActivity {
     EditText editKeyName;
-    EditText editTextPublicKey;
     EditText editTextPrivateKey;
 
     protected void onCreate(Bundle savedInstanceState) {
@@ -23,7 +22,6 @@ public class ActivityFormKey extends FragmentActivity {
         setContentView(R.layout.activity_key_form);
 
         editKeyName = (EditText) findViewById(R.id.editKeyName);
-        editTextPublicKey = (EditText) findViewById(R.id.editTextPublicKey);
         editTextPrivateKey = (EditText) findViewById(R.id.editTextPrivateKey);
 
         Intent myIntent = getIntent(); // gets the previously created intent
@@ -33,10 +31,12 @@ public class ActivityFormKey extends FragmentActivity {
 
             // fill UI from keys folder
             try {
-                editTextPublicKey.setText(helpers.loadPublicKey(keyname));
                 editTextPrivateKey.setText(helpers.loadPrivateKey(keyname));
             } catch (IOException e) {
-                throw new RuntimeException(e);
+                Toast.makeText(getBaseContext(),
+                        "Unable to load SSH key: " + e.getMessage(),
+                        Toast.LENGTH_LONG).show();
+                finish();
             }
         }
 
@@ -45,10 +45,14 @@ public class ActivityFormKey extends FragmentActivity {
             @Override
             public void onClick(View view) {
                 try {
-                    helpers.saveKeys(editKeyName.getText().toString(), editTextPublicKey.getText().toString(), editTextPrivateKey.getText().toString());
+                    helpers.saveKeys(
+                            editKeyName.getText().toString(),
+                            editTextPrivateKey.getText().toString());
                     finish();
                 } catch (IOException e) {
-                    Toast.makeText(getBaseContext(),  "Key name has invalid characters", Toast.LENGTH_LONG ).show();
+                    Toast.makeText(getBaseContext(),
+                            "Unable to save SSH key: " + e.getMessage(),
+                            Toast.LENGTH_LONG).show();
                 }
             }
         });

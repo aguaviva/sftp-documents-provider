@@ -42,7 +42,9 @@ public class Ssh2 {
     public static native int session_last_errorno(int session_id);
     public static native String session_get_banner(int session_id);
     public static native byte[] get_host_key_hash(int session_id);
-    public static native int session_auth(int session_id, String username, String pubkey, String privkey, String passphrase);
+    public static native String session_auth_methods(int session_id, String username);
+    public static native int session_auth(int session_id, String username, String pubkey,
+                                          String privkey, String passphrase);
     public static native int receive(int session_id, String jscppath);
 
     //----------------------------
@@ -54,6 +56,7 @@ public class Ssh2 {
 
     public static native int openfile(int sftp_session_id, String jscppath, int creation_flags, int permissions_flags);
     public static native int closefile(int sftp_handle_id);
+    public static native int fsyncfile(int sftp_handle_id);
     public static native int readfile(int sftp_handle_id, byte[] data, int offset, int len);
     public static native int writefile(int sftp_handle_id, byte[] data, int offset, int length);
     public static native int seekfile(int sftp_handle_id, long offset);

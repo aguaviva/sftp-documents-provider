@@ -21,15 +21,33 @@ public class SftpFile {
         this.ssh2_sftp_session = ssh2_sftp_session;
 
         Log.v(TAG, "open " + mode + ": " + filename);
-        int flags = 0;
-        if (mode.startsWith("r")) {
-            flags |= Ssh2.LIBSSH2_FXF_READ;
-        } else if (mode.startsWith("w")) {
-            flags |= Ssh2.LIBSSH2_FXF_CREAT;
-            flags |= Ssh2.LIBSSH2_FXF_WRITE;
-        } else if (mode.startsWith("rw")) {
-            flags |= Ssh2.LIBSSH2_FXF_READ;
-            flags |= Ssh2.LIBSSH2_FXF_WRITE;
+        if (mode == null) {
+            throw new FileNotFoundException("Open mode is null");
+        }
+        int flags;
+        switch (mode) {
+            case "r":
+                flags = Ssh2.LIBSSH2_FXF_READ;
+                break;
+            case "w":
+            case "wt":
+                flags = Ssh2.LIBSSH2_FXF_WRITE | Ssh2.LIBSSH2_FXF_CREAT
+                        | Ssh2.LIBSSH2_FXF_TRUNC;
+                break;
+            case "wa":
+                flags = Ssh2.LIBSSH2_FXF_WRITE | Ssh2.LIBSSH2_FXF_CREAT
+                        | Ssh2.LIBSSH2_FXF_APPEND;
+                break;
+            case "rw":
+                flags = Ssh2.LIBSSH2_FXF_READ | Ssh2.LIBSSH2_FXF_WRITE
+                        | Ssh2.LIBSSH2_FXF_CREAT;
+                break;
+            case "rwt":
+                flags = Ssh2.LIBSSH2_FXF_READ | Ssh2.LIBSSH2_FXF_WRITE
+                        | Ssh2.LIBSSH2_FXF_CREAT | Ssh2.LIBSSH2_FXF_TRUNC;
+                break;
+            default:
+            throw new FileNotFoundException("Unsupported open mode: " + mode);
         }
 
         int permissions_flags =
@@ -79,13 +97,24 @@ public class SftpFile {
 
         synchronized (lock) {
             stat = Ssh2.sftp_stat(ssh2_sftp_session, filename);
-            if (stat.startsWith("*")) {
+            if (stat == null || stat.startsWith("*")) {
                 throwIOException();
             }
         }
 
-        String p[] = stat.split(" ");
-        return Long.parseLong(p[2]);
+        String p[] = stat.trim().split("\\s+", 4);
+        if (p.length < 3) {
+            throwIOException();
+        }
+        try {
+            long size = Long.parseLong(p[2]);
+            if (size < 0) {
+                throw new NumberFormatException("Negative remote file size");
+            }
+            return size;
+        } catch (NumberFormatException e) {
+            throw new IOException("Invalid remote file size", e);
+        }
     }
     public int read(byte[] buffer, int length) throws IOException {
         int offset = 0;
@@ -114,6 +143,8 @@ public class SftpFile {
                 int bytes_written = Ssh2.writefile(sftp_handle_id, buffer, offset, length);
                 if (bytes_written < 0) {
                     throwIOException();
+                } else if (bytes_written == 0) {
+                    throw new IOException("Remote write made no progress");
                 }
                 offset += bytes_written;
                 length -= bytes_written;
@@ -122,6 +153,14 @@ public class SftpFile {
         bytes_written += offset;
 
         return offset;
+    }
+
+    public void sync() throws IOException {
+        synchronized (lock) {
+            if (Ssh2.fsyncfile(sftp_handle_id) < 0) {
+                throwIOException();
+            }
+        }
     }
 
     private String throwIOException() throws IOException {

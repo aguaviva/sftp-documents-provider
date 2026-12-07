@@ -19,14 +19,15 @@ package com.aguaviva.android.sftpstorageprovider;
 
 import static android.os.Build.VERSION.SDK_INT;
 
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.MatrixCursor;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
-import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.storage.StorageManager;
 import android.provider.DocumentsContract;
@@ -51,7 +52,10 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -84,15 +88,50 @@ public class MyCloudProvider extends DocumentsProvider {
             Document.COLUMN_SIZE
     };
 
-    String currentConnectionName = "";
+    private volatile String currentConnectionName = "";
+    private String connectionErrorName;
+    private String connectionError;
+    private final Set<String> pendingConnectionDocumentIds = new HashSet<>();
     private SftpSession sftp_session = null;
     private StorageManager mStorageManager;
 
     class CacheEntry {
         public List<String> files = new ArrayList<>();
-        public boolean loading = true;
+        public volatile boolean loading = true;
+        public volatile String error = null;
     }
+
+    private static final class RemoteDocument {
+        final String filename;
+        final String mimeType;
+        final long size;
+        final long lastModified;
+        final int flags;
+
+        RemoteDocument(String filename, String mimeType, long size, long lastModified, int flags) {
+            this.filename = filename;
+            this.mimeType = mimeType;
+            this.size = size;
+            this.lastModified = lastModified;
+            this.flags = flags;
+        }
+    }
+
+    private void clearDirectoryCache() {
+        synchronized (cache_ls) {
+            cache_ls.clear();
+        }
+    }
+
+    private static final class QueryOptions {
+        String[] sortColumns = new String[0];
+        boolean descending;
+        int offset;
+        int limit = Integer.MAX_VALUE;
+    }
+
     ConcurrentHashMap<String, CacheEntry> cache_ls = new ConcurrentHashMap<>();
+    private static final int LISTING_PROGRESS_NOTIFY_INTERVAL = 25;
 
     @Override
     public boolean onCreate() {
@@ -105,7 +144,7 @@ public class MyCloudProvider extends DocumentsProvider {
         Ssh2.init_ssh();
 
         if (sftp_session==null)
-            sftp_session = new SftpSession(Looper.getMainLooper());
+            sftp_session = new SftpSession();
 
         return true;
     }
@@ -113,31 +152,168 @@ public class MyCloudProvider extends DocumentsProvider {
     public static final int SSH_CONNECTED = 0;
     public static final int SSH_DISCONNECTED = 1;
     public static final int SSH_CONNECTING = 2;
-    private int ssh_state = SSH_DISCONNECTED;
+    private volatile int ssh_state = SSH_DISCONNECTED;
 
-    private MatrixCursor connectingMatrixCursor(String documentId) {
-        MatrixCursor result = new MatrixCursor(DEFAULT_DOCUMENT_PROJECTION) {
-            public String extra_info = null;
-
+    private MatrixCursor loadingCursor(Uri notificationUri, String[] projection, String message) {
+        MatrixCursor result = new MatrixCursor(resolveDocumentProjection(projection)) {
             @Override
             public Bundle getExtras() {
                 Bundle bundle = new Bundle();
-                bundle.putBoolean(DocumentsContract.EXTRA_LOADING, extra_info != null);
-                bundle.putString(DocumentsContract.EXTRA_INFO, "queryDocument: Connecting to server ...");
+                bundle.putBoolean(DocumentsContract.EXTRA_LOADING, true);
+                bundle.putString(DocumentsContract.EXTRA_INFO, message);
                 return bundle;
             }
         };
 
-        result.setNotificationUri(getContext().getContentResolver(), DocumentsContract.buildDocumentUri(BuildConfig.DOCUMENTS_AUTHORITY, documentId));
+        result.setNotificationUri(getContext().getContentResolver(), notificationUri);
         return result;
     }
 
-    private MatrixCursor connectIfNecessary(String documentId)
-    {
-        synchronized (currentConnectionName) {
+    private MatrixCursor connectingMatrixCursor(String documentId, String[] projection,
+                                                boolean childListing) {
+        Uri notificationUri = childListing
+                ? DocumentsContract.buildChildDocumentsUri(
+                        BuildConfig.DOCUMENTS_AUTHORITY, documentId)
+                : DocumentsContract.buildDocumentUri(
+                        BuildConfig.DOCUMENTS_AUTHORITY, documentId);
+        return loadingCursor(
+                notificationUri,
+                projection,
+                getContext().getString(R.string.sftp_connecting));
+    }
+
+    private MatrixCursor connectionErrorCursor(String documentId, String[] projection,
+                                               boolean childListing, String message) {
+        Uri notificationUri = childListing
+                ? DocumentsContract.buildChildDocumentsUri(
+                        BuildConfig.DOCUMENTS_AUTHORITY, documentId)
+                : DocumentsContract.buildDocumentUri(
+                        BuildConfig.DOCUMENTS_AUTHORITY, documentId);
+        MatrixCursor result = new MatrixCursor(resolveDocumentProjection(projection)) {
+            @Override
+            public Bundle getExtras() {
+                Bundle bundle = new Bundle();
+                bundle.putBoolean(DocumentsContract.EXTRA_LOADING, false);
+                bundle.putString(DocumentsContract.EXTRA_ERROR, message);
+                bundle.putString(DocumentsContract.EXTRA_INFO, message);
+                return bundle;
+            }
+        };
+        result.setNotificationUri(getContext().getContentResolver(), notificationUri);
+        return result;
+    }
+
+    private void notifyConnectionWaiters() {
+        Set<String> documentIds;
+        synchronized (this) {
+            documentIds = new HashSet<>(pendingConnectionDocumentIds);
+            pendingConnectionDocumentIds.clear();
+        }
+        for (String documentId : documentIds) {
+            getContext().getContentResolver().notifyChange(
+                    DocumentsContract.buildDocumentUri(
+                            BuildConfig.DOCUMENTS_AUTHORITY, documentId), null);
+            notifyChildrenChanged(documentId);
+        }
+    }
+
+    private void notifyChildrenChanged(String parentDocumentId) {
+        Uri uri = DocumentsContract.buildChildDocumentsUri(
+                BuildConfig.DOCUMENTS_AUTHORITY, parentDocumentId);
+        getContext().getContentResolver().notifyChange(uri, null);
+    }
+
+    private static void addColumn(MatrixCursor cursor, MatrixCursor.RowBuilder row,
+                                  String column, Object value) {
+        int index = cursor.getColumnIndex(column);
+        if (index >= 0) {
+            row.add(column, value);
+        }
+    }
+
+    private void validateDocumentId(String documentId) throws FileNotFoundException {
+        if (documentId == null || documentId.isEmpty() || documentId.indexOf('\0') >= 0) {
+            throw new FileNotFoundException("Invalid document ID");
+        }
+        String connectionName = getConnectionNameFrom(documentId);
+        if (connectionName.isEmpty() || ".".equals(connectionName)
+                || "..".equals(connectionName)) {
+            throw new FileNotFoundException("Invalid document ID");
+        }
+        for (String part : getRemotePath(documentId).split("/")) {
+            if (".".equals(part) || "..".equals(part)) {
+                throw new FileNotFoundException("Invalid document path");
+            }
+        }
+    }
+
+    private static void validateDisplayName(String displayName) throws FileNotFoundException {
+        if (displayName == null || displayName.isEmpty()
+                || displayName.indexOf('/') >= 0 || displayName.indexOf('\0') >= 0
+                || ".".equals(displayName) || "..".equals(displayName)) {
+            throw new FileNotFoundException("Invalid document name");
+        }
+    }
+
+    private void ensureConnected(String documentId) throws FileNotFoundException {
+        validateDocumentId(documentId);
+        String connectionName = getConnectionNameFrom(documentId);
+        synchronized (this) {
+            if (SSH_CONNECTED == ssh_state && connectionName.equals(currentConnectionName)) {
+                return;
+            }
+            if (SSH_CONNECTING == ssh_state) {
+                throw new FileNotFoundException("Connection to " + connectionName + " is still being established");
+            }
+            if (!currentConnectionName.isEmpty()
+                    && !connectionName.equals(currentConnectionName)) {
+                sftp_session.Disconnect();
+                currentConnectionName = "";
+                clearDirectoryCache();
+            }
+            ssh_state = SSH_CONNECTING;
+        }
+        try {
+            if (!sftp_session.Connect(connectionName, true)) {
+                String message = "Unable to connect to " + connectionName + ": "
+                        + sftp_session.getLastError();
+                synchronized (this) {
+                    ssh_state = SSH_DISCONNECTED;
+                    currentConnectionName = "";
+                    connectionErrorName = connectionName;
+                    connectionError = message;
+                }
+                notifyConnectionWaiters();
+                throw new FileNotFoundException(message);
+            }
+            synchronized (this) {
+                ssh_state = SSH_CONNECTED;
+                currentConnectionName = connectionName;
+                connectionErrorName = null;
+                connectionError = null;
+            }
+            notifyConnectionWaiters();
+        } catch (RuntimeException e) {
+            synchronized (this) {
+                ssh_state = SSH_DISCONNECTED;
+                currentConnectionName = "";
+                connectionErrorName = connectionName;
+                connectionError = "Unable to connect to " + connectionName + ": "
+                        + (e.getMessage() == null ? "unexpected connection error" : e.getMessage());
+            }
+            notifyConnectionWaiters();
+            throw new FileNotFoundException(connectionError);
+        }
+    }
+
+    private MatrixCursor connectIfNecessary(String documentId, String[] projection,
+                                            boolean childListing) throws FileNotFoundException {
+        validateDocumentId(documentId);
+        synchronized (this) {
 
             if (ssh_state == SSH_CONNECTING ) {
-                return connectingMatrixCursor(documentId);
+                pendingConnectionDocumentIds.add(documentId);
+                return connectingMatrixCursor(documentId, projection, childListing);
             }
 
             String connectionName = getConnectionNameFrom(documentId);
@@ -145,6 +321,7 @@ public class MyCloudProvider extends DocumentsProvider {
                 if (currentConnectionName.equals("")==false) {
                     sftp_session.Disconnect();
                     currentConnectionName = "";
+                    clearDirectoryCache();
                 }
                 ssh_state = SSH_DISCONNECTED;
             }
@@ -152,16 +329,49 @@ public class MyCloudProvider extends DocumentsProvider {
             if (ssh_state == SSH_CONNECTED)
                 return null;
 
-            ssh_state = SSH_CONNECTING;
+            if (connectionName.equals(connectionErrorName) && connectionError != null) {
+                String message = connectionError;
+                connectionErrorName = null;
+                connectionError = null;
+                return connectionErrorCursor(documentId, projection, childListing, message);
+            }
 
-            MatrixCursor result = connectingMatrixCursor(documentId);
+            ssh_state = SSH_CONNECTING;
+            pendingConnectionDocumentIds.add(documentId);
+
+            MatrixCursor result = connectingMatrixCursor(documentId, projection, childListing);
 
             new Thread() {
                 public void run() {
-                    sftp_session.Connect(connectionName, true);
-                    ssh_state = SSH_CONNECTED;
-                    currentConnectionName = connectionName;
-                    MyCloudProvider.this.getContext().getContentResolver().notifyChange(DocumentsContract.buildDocumentUri(BuildConfig.DOCUMENTS_AUTHORITY, documentId), null);
+                    try {
+                        if (!sftp_session.Connect(connectionName, true)) {
+                            synchronized (MyCloudProvider.this) {
+                                ssh_state = SSH_DISCONNECTED;
+                                currentConnectionName = "";
+                                connectionErrorName = connectionName;
+                                connectionError = "Unable to connect to " + connectionName + ": "
+                                        + sftp_session.getLastError();
+                            }
+                        } else {
+                            synchronized (MyCloudProvider.this) {
+                                ssh_state = SSH_CONNECTED;
+                                currentConnectionName = connectionName;
+                                connectionErrorName = null;
+                                connectionError = null;
+                            }
+                        }
+                    } catch (RuntimeException e) {
+                        Log.e(TAG, "Failed to connect to " + connectionName, e);
+                        synchronized (MyCloudProvider.this) {
+                            ssh_state = SSH_DISCONNECTED;
+                            currentConnectionName = "";
+                            connectionErrorName = connectionName;
+                            connectionError = "Unable to connect to " + connectionName + ": "
+                                    + (e.getMessage() == null
+                                            ? "unexpected connection error" : e.getMessage());
+                        }
+                    }
+                    notifyConnectionWaiters();
                 }
             }.start();
 
@@ -191,26 +401,28 @@ public class MyCloudProvider extends DocumentsProvider {
             try {
                 connection = helpers.loadConnection(connectionName);
             } catch (IOException e) {
-                throw new RuntimeException(e);
+                Log.e(TAG, "Unable to load connection " + connectionName, e);
+                continue;
             } catch (JSONException e) {
-                throw new RuntimeException(e);
+                Log.e(TAG, "Invalid connection settings for " + connectionName, e);
+                continue;
             }
 
             final MatrixCursor.RowBuilder row = result.newRow();
-            row.add(Root.COLUMN_ROOT_ID, connectionName);
-            row.add(Root.COLUMN_TITLE, getContext().getString(R.string.app_name));
-            row.add(Root.COLUMN_SUMMARY, connectionName);
-            row.add(Root.COLUMN_DOCUMENT_ID, connectionName);
-            row.add(Root.COLUMN_ICON, R.drawable.ic_launcher);
-            //row.add(Root.COLUMN_AVAILABLE_BYTES, mBaseDir.getFreeSpace());
+            addColumn(result, row, Root.COLUMN_ROOT_ID, connectionName);
+            addColumn(result, row, Root.COLUMN_MIME_TYPES, Document.MIME_TYPE_DIR);
+            addColumn(result, row, Root.COLUMN_TITLE, getContext().getString(R.string.app_name));
+            addColumn(result, row, Root.COLUMN_SUMMARY, connectionName);
+            addColumn(result, row, Root.COLUMN_DOCUMENT_ID, connectionName);
+            addColumn(result, row, Root.COLUMN_ICON, R.drawable.ic_launcher);
 
             if (SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
-                row.add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE
+                addColumn(result, row, Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE
                         //| Root.FLAG_SUPPORTS_RECENTS
                         //| Root.FLAG_SUPPORTS_SEARCH
                 );
             } else {
-                row.add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE |
+                addColumn(result, row, Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE |
                         //Root.FLAG_SUPPORTS_RECENTS |
                         //Root.FLAG_SUPPORTS_SEARCH |
                         Root.FLAG_SUPPORTS_IS_CHILD);
@@ -246,6 +458,9 @@ public class MyCloudProvider extends DocumentsProvider {
 
     private String getParent(String documentId) {
         int l = documentId.lastIndexOf("/");
+        if (l < 0) {
+            return documentId;
+        }
         String parentId = documentId.substring(0, l);
         return parentId;
     }
@@ -257,8 +472,10 @@ public class MyCloudProvider extends DocumentsProvider {
     }
 
     private void notifyChange(String documentId) {
+        getContext().getContentResolver().notifyChange(
+                DocumentsContract.buildDocumentUri(BuildConfig.DOCUMENTS_AUTHORITY, documentId), null);
+        notifyChildrenChanged(documentId);
         synchronized (cache_ls) {
-            getContext().getContentResolver().notifyChange(DocumentsContract.buildDocumentUri(BuildConfig.DOCUMENTS_AUTHORITY, documentId), null);
             cache_ls.remove(documentId);
         }
     }
@@ -268,6 +485,7 @@ public class MyCloudProvider extends DocumentsProvider {
     public Cursor queryDocument(String documentId, String[] projection)
             throws FileNotFoundException {
 
+        validateDocumentId(documentId);
         synchronized(this) {
             Log.v(TAG, "Begin queryDocument: " + documentId);
 
@@ -277,26 +495,41 @@ public class MyCloudProvider extends DocumentsProvider {
                 MatrixCursor result = new MatrixCursor(resolveDocumentProjection(projection));
                 Log.v(TAG, "Is root!");
                 final MatrixCursor.RowBuilder row = result.newRow();
-                row.add(Document.COLUMN_DOCUMENT_ID, documentId);
-                row.add(Document.COLUMN_DISPLAY_NAME, documentId);
-                row.add(Document.COLUMN_ICON, R.drawable.ic_launcher);
-                row.add(Document.COLUMN_MIME_TYPE, Document.MIME_TYPE_DIR);
-                row.add(Document.COLUMN_FLAGS, Document.FLAG_DIR_SUPPORTS_CREATE);
+                addColumn(result, row, Document.COLUMN_DOCUMENT_ID, documentId);
+                addColumn(result, row, Document.COLUMN_DISPLAY_NAME, documentId);
+                addColumn(result, row, Document.COLUMN_ICON, R.drawable.ic_launcher);
+                addColumn(result, row, Document.COLUMN_MIME_TYPE, Document.MIME_TYPE_DIR);
+                addColumn(result, row, Document.COLUMN_FLAGS, Document.FLAG_DIR_SUPPORTS_CREATE);
 
                 result.setNotificationUri(getContext().getContentResolver(), DocumentsContract.buildDocumentUri(BuildConfig.DOCUMENTS_AUTHORITY, documentId));
                 return result;
 
             } else {
 
-                MatrixCursor result1 = connectIfNecessary(documentId);
+                MatrixCursor result1 = connectIfNecessary(documentId, projection, false);
                 if (result1 != null)
                     return result1;
 
                 {
                     MatrixCursor result = new MatrixCursor(resolveDocumentProjection(projection));
 
-                    String entry  = sftp_session.stat(getRemotePath(documentId));
-                    includeFile(result, getParent(documentId), entry + " " + getFilename(documentId));
+                    String entry;
+                    try {
+                        entry = sftp_session.stat(getRemotePath(documentId));
+                    } catch (FileNotFoundException e) {
+                        throw e;
+                    } catch (RuntimeException e) {
+                        Log.e(TAG, "Unable to query " + documentId, e);
+                        throw new FileNotFoundException("Unable to query "
+                                + getFilename(documentId) + ": " + e.getMessage());
+                    }
+                    RemoteDocument document = parseRemoteDocument(
+                            entry + " " + getFilename(documentId));
+                    if (document == null) {
+                        throw new FileNotFoundException("Unable to read metadata for "
+                                + getFilename(documentId) + ": " + sftp_session.getLastError());
+                    }
+                    includeFile(result, documentId, document);
 
                     result.setNotificationUri(getContext().getContentResolver(), DocumentsContract.buildDocumentUri(BuildConfig.DOCUMENTS_AUTHORITY, documentId));
                     return result;
@@ -311,60 +544,210 @@ public class MyCloudProvider extends DocumentsProvider {
     @Override
     public Cursor queryChildDocuments(String parentDocumentId, String[] projection,
                                       String sortOrder) throws FileNotFoundException {
-
-        MatrixCursor result1 = connectIfNecessary(parentDocumentId);
-        if (result1 != null)
-            return result1;
-
-        synchronized (cache_ls) {
-            CacheEntry cacheEntry = cache_ls.get(parentDocumentId);
-            if (cacheEntry != null) {
-                if (cacheEntry.loading == true) {
-                    // cache busy
-                    return connectingMatrixCursor(parentDocumentId);
-                } else {
-                    // cache hit
-                    final MatrixCursor result = new MatrixCursor(resolveDocumentProjection(projection));
-                    for (String entry : cacheEntry.files) {
-                        includeFile(result, parentDocumentId, entry);
-                    }
-
-                    result.setNotificationUri(getContext().getContentResolver(), DocumentsContract.buildChildDocumentsUri(BuildConfig.DOCUMENTS_AUTHORITY, parentDocumentId));
-                    return result;
+        QueryOptions options = new QueryOptions();
+        if (sortOrder != null && !sortOrder.trim().isEmpty()) {
+            String[] parts = sortOrder.trim().split("\\s+");
+            if (parts.length <= 2) {
+                String column = parts[0].replace("\"", "").replace("`", "");
+                boolean validDirection = parts.length == 1
+                        || "ASC".equalsIgnoreCase(parts[1])
+                        || "DESC".equalsIgnoreCase(parts[1]);
+                if (validDirection && isSortableColumn(column)) {
+                    options.sortColumns = new String[]{column};
+                    options.descending = parts.length == 2 && "DESC".equalsIgnoreCase(parts[1]);
                 }
-            } else {
-                // cache miss
-                CacheEntry newCacheEntry = new CacheEntry();
-                cache_ls.put(parentDocumentId, newCacheEntry); //this indicates WIP
-
-                MatrixCursor wipCursor = connectingMatrixCursor(parentDocumentId);
-
-                new Thread() {
-                    public void run() {
-                        CacheEntry finalCacheEntry = newCacheEntry;
-                        sftp_session.ls(getRemotePath(parentDocumentId), new SFTP.onGetFileListener() {
-                            @Override
-                            public boolean listen(String entry) {
-                                if (entry.endsWith(" .") || entry.endsWith(" ..")) {
-
-                                } else {
-                                    finalCacheEntry.files.add(entry);
-                                }
-                                return true;
-                            }
-
-                            @Override
-                            public void done() {
-                                finalCacheEntry.loading = false;
-                                getContext().getContentResolver().notifyChange(DocumentsContract.buildDocumentUri(BuildConfig.DOCUMENTS_AUTHORITY, parentDocumentId), null);
-                            }
-                        });
-                    }
-                }.start();
-
-                return wipCursor;
             }
         }
+        return queryChildDocumentsInternal(parentDocumentId, projection, options);
+    }
+
+    @Override
+    public Cursor queryChildDocuments(String parentDocumentId, String[] projection,
+                                      Bundle queryArgs) throws FileNotFoundException {
+        QueryOptions options = new QueryOptions();
+        if (queryArgs != null) {
+            options.sortColumns = supportedSortColumns(
+                    queryArgs.getStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS));
+            options.descending = queryArgs.getInt(
+                    ContentResolver.QUERY_ARG_SORT_DIRECTION,
+                    ContentResolver.QUERY_SORT_DIRECTION_ASCENDING)
+                    == ContentResolver.QUERY_SORT_DIRECTION_DESCENDING;
+            options.offset = Math.max(0,
+                    queryArgs.getInt(ContentResolver.QUERY_ARG_OFFSET, 0));
+            int requestedLimit = queryArgs.getInt(
+                    ContentResolver.QUERY_ARG_LIMIT, Integer.MAX_VALUE);
+            if (requestedLimit >= 0) {
+                options.limit = requestedLimit;
+            }
+        }
+        return queryChildDocumentsInternal(parentDocumentId, projection, options);
+    }
+
+    private Cursor queryChildDocumentsInternal(String parentDocumentId, String[] projection,
+                                               QueryOptions options)
+            throws FileNotFoundException {
+        MatrixCursor connectionCursor = connectIfNecessary(parentDocumentId, projection, true);
+        if (connectionCursor != null) {
+            return connectionCursor;
+        }
+
+        CacheEntry cacheEntry;
+        boolean startListing = false;
+        synchronized (cache_ls) {
+            cacheEntry = cache_ls.get(parentDocumentId);
+            if (cacheEntry == null) {
+                cacheEntry = new CacheEntry();
+                cache_ls.put(parentDocumentId, cacheEntry);
+                startListing = true;
+            }
+        }
+        if (startListing) {
+            startDirectoryListing(parentDocumentId, cacheEntry);
+        }
+        synchronized (cacheEntry) {
+            return createDirectoryCursor(parentDocumentId, projection, cacheEntry.files,
+                    options, cacheEntry.loading, cacheEntry.error);
+        }
+    }
+
+    private void startDirectoryListing(String parentDocumentId, CacheEntry cacheEntry) {
+        new Thread(() -> {
+            try {
+                sftp_session.ls(getRemotePath(parentDocumentId), new SFTP.onGetFileListener() {
+                    @Override
+                    public boolean listen(String entry) {
+                        if (parseRemoteDocument(entry) == null) {
+                            return true;
+                        }
+                        int entriesRead;
+                        synchronized (cacheEntry) {
+                            cacheEntry.files.add(entry);
+                            entriesRead = cacheEntry.files.size();
+                        }
+                        if (entriesRead == 1
+                                || entriesRead % LISTING_PROGRESS_NOTIFY_INTERVAL == 0) {
+                            notifyChildrenChanged(parentDocumentId);
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public void done() {
+                        synchronized (cacheEntry) {
+                            cacheEntry.loading = false;
+                        }
+                        notifyChildrenChanged(parentDocumentId);
+                    }
+
+                    @Override
+                    public void failed(String message) {
+                        synchronized (cacheEntry) {
+                            cacheEntry.loading = false;
+                            cacheEntry.error = message;
+                        }
+                        notifyChildrenChanged(parentDocumentId);
+                    }
+                });
+            } catch (RuntimeException e) {
+                Log.e(TAG, "Unable to list " + parentDocumentId, e);
+                synchronized (cacheEntry) {
+                    cacheEntry.loading = false;
+                    cacheEntry.error = e.getMessage() == null
+                            ? "Unable to read remote directory"
+                            : e.getMessage();
+                }
+                notifyChildrenChanged(parentDocumentId);
+            }
+        }, "SFTP directory listing").start();
+    }
+
+    private MatrixCursor createDirectoryCursor(String parentDocumentId, String[] projection,
+                                              List<String> entries, QueryOptions options,
+                                              boolean loading, String error) {
+        List<RemoteDocument> documents = new ArrayList<>();
+        for (String entry : entries) {
+            RemoteDocument document = parseRemoteDocument(entry);
+            if (document != null) {
+                documents.add(document);
+            }
+        }
+        if (options.sortColumns.length > 0) {
+            documents.sort(remoteDocumentComparator(options));
+        }
+
+        int start = Math.min(options.offset, documents.size());
+        int end = (int) Math.min((long) documents.size(),
+                (long) start + options.limit);
+        final int entriesRead = documents.size();
+        final String info = loading
+                ? (entriesRead == 0
+                        ? getContext().getString(R.string.folder_reading)
+                        : getContext().getString(R.string.folder_reading_count, entriesRead))
+                : null;
+        MatrixCursor result = new MatrixCursor(resolveDocumentProjection(projection)) {
+            @Override
+            public Bundle getExtras() {
+                Bundle bundle = new Bundle();
+                bundle.putBoolean(DocumentsContract.EXTRA_LOADING, loading);
+                if (info != null) {
+                    bundle.putString(DocumentsContract.EXTRA_INFO, info);
+                }
+                if (error != null) {
+                    bundle.putString(DocumentsContract.EXTRA_ERROR, error);
+                    bundle.putString(DocumentsContract.EXTRA_INFO, error);
+                }
+                return bundle;
+            }
+        };
+        for (int i = start; i < end; i++) {
+            RemoteDocument document = documents.get(i);
+            includeFile(result, parentDocumentId + "/" + document.filename, document);
+        }
+        result.setNotificationUri(getContext().getContentResolver(),
+                DocumentsContract.buildChildDocumentsUri(
+                        BuildConfig.DOCUMENTS_AUTHORITY, parentDocumentId));
+        return result;
+    }
+
+    private static boolean isSortableColumn(String column) {
+        return Document.COLUMN_DISPLAY_NAME.equals(column)
+                || Document.COLUMN_LAST_MODIFIED.equals(column)
+                || Document.COLUMN_SIZE.equals(column)
+                || Document.COLUMN_MIME_TYPE.equals(column);
+    }
+
+    private static String[] supportedSortColumns(String[] columns) {
+        if (columns == null || columns.length == 0) {
+            return new String[0];
+        }
+        List<String> supported = new ArrayList<>();
+        for (String column : columns) {
+            if (column != null && isSortableColumn(column)) {
+                supported.add(column);
+            }
+        }
+        return supported.toArray(new String[0]);
+    }
+
+    private static Comparator<RemoteDocument> remoteDocumentComparator(QueryOptions options) {
+        return (left, right) -> {
+            for (String column : options.sortColumns) {
+                int comparison;
+                if (Document.COLUMN_LAST_MODIFIED.equals(column)) {
+                    comparison = Long.compare(left.lastModified, right.lastModified);
+                } else if (Document.COLUMN_SIZE.equals(column)) {
+                    comparison = Long.compare(left.size, right.size);
+                } else if (Document.COLUMN_MIME_TYPE.equals(column)) {
+                    comparison = left.mimeType.compareToIgnoreCase(right.mimeType);
+                } else {
+                    comparison = left.filename.compareToIgnoreCase(right.filename);
+                }
+                if (comparison != 0) {
+                    return options.descending ? -comparison : comparison;
+                }
+            }
+            return left.filename.compareToIgnoreCase(right.filename);
+        };
     }
     // END_INCLUDE(query_child_documents)
 
@@ -374,9 +757,18 @@ public class MyCloudProvider extends DocumentsProvider {
     public ParcelFileDescriptor openDocument(final String documentId, final String mode, CancellationSignal signal)
             throws FileNotFoundException {
 
-        //Log.v(TAG, "openDocument, mode: " + mode + " " + documentId);
+        if (signal != null) {
+            signal.throwIfCanceled();
+        }
+        ensureConnected(documentId);
+        if (signal != null) {
+            signal.throwIfCanceled();
+        }
+
         try {
-            return sftp_session.GetParcelFileDescriptor(getContext(), mStorageManager, getRemotePath(documentId), mode, new SftpSession.Listener() {
+            ParcelFileDescriptor descriptor = sftp_session.GetParcelFileDescriptor(
+                    getContext(), mStorageManager, getRemotePath(documentId), mode,
+                    new SftpSession.Listener() {
                 @Override
                 public void close() {
                     if (mode.startsWith("w") || mode.startsWith("rw") ) {
@@ -385,8 +777,15 @@ public class MyCloudProvider extends DocumentsProvider {
                     }
                 }
             });
+            if (signal != null && signal.isCanceled()) {
+                descriptor.close();
+                signal.throwIfCanceled();
+            }
+            return descriptor;
         } catch (IOException e) {
-            throw new IllegalStateException(e);
+            Log.e(TAG, "Unable to open " + documentId, e);
+            throw new FileNotFoundException("Unable to open " + getFilename(documentId)
+                    + ": " + (e.getMessage() == null ? "I/O error" : e.getMessage()));
         }
     }
     // END_INCLUDE(open_document)
@@ -395,7 +794,19 @@ public class MyCloudProvider extends DocumentsProvider {
     //Test if a document is descendant (child, grandchild, etc) from the given parent.
     @Override
     public boolean isChildDocument(String parentDocumentId, String documentId) {
-        return documentId.startsWith(parentDocumentId);
+        if (documentId == null || parentDocumentId == null) {
+            return false;
+        }
+        if (documentId.equals(parentDocumentId)) {
+            return false;
+        }
+        if (!documentId.startsWith(parentDocumentId)) {
+            return false;
+        }
+        int nextIndex = parentDocumentId.length();
+        return documentId.length() > nextIndex
+                && (documentId.charAt(nextIndex) == '/'
+                || parentDocumentId.endsWith("/"));
     }
     // END_INCLUDE(is_child_document)
 
@@ -404,12 +815,29 @@ public class MyCloudProvider extends DocumentsProvider {
     public String createDocument(String parentDocumentId, String mimeType, String displayName)
             throws FileNotFoundException {
         Log.v(TAG, "createDocument");
+        ensureConnected(parentDocumentId);
+        validateDisplayName(displayName);
 
-        getContext().getContentResolver().notifyChange(DocumentsContract.buildDocumentUri(BuildConfig.DOCUMENTS_AUTHORITY, parentDocumentId), null);
+        String documentId = parentDocumentId + "/" + displayName;
+        String remotePath = getRemotePath(documentId);
+        int result;
+        try {
+            if (Document.MIME_TYPE_DIR.equals(mimeType)) {
+                result = sftp_session.mkdir(remotePath);
+            } else {
+                result = sftp_session.createFile(remotePath);
+            }
+        } catch (RuntimeException e) {
+            Log.e(TAG, "Unable to create " + documentId, e);
+            throw new FileNotFoundException("Unable to create " + displayName + ": " + e.getMessage());
+        }
+        if (result < 0) {
+            throw new FileNotFoundException("Unable to create " + displayName
+                    + ": " + sftp_session.getLastError());
+        }
 
         notifyChange(parentDocumentId);
-
-        return parentDocumentId + "/" + displayName;
+        return documentId;
     }
     // END_INCLUDE(create_document)
 
@@ -418,11 +846,16 @@ public class MyCloudProvider extends DocumentsProvider {
     public String renameDocument(String documentId, String displayName)
             throws FileNotFoundException {
         Log.v(TAG, "renameDocument");
-        if (displayName == null) {
-            throw new FileNotFoundException("Failed to rename document, new name is null");
+        ensureConnected(documentId);
+        if (getConnectionNameFrom(documentId).equals(documentId)) {
+            throw new FileNotFoundException("Cannot rename a connection root");
         }
+        validateDisplayName(displayName);
 
         String newName = getParent(documentId)+"/"+displayName;
+        if (newName.equals(documentId)) {
+            return documentId;
+        }
         int res = sftp_session.rename(getRemotePath(documentId), getRemotePath(newName));
         if (res <0) {
             throw new FileNotFoundException(sftp_session.getLastError());
@@ -440,6 +873,10 @@ public class MyCloudProvider extends DocumentsProvider {
     @Override
     public void deleteDocument(String documentId) throws FileNotFoundException {
         Log.v(TAG, "deleteDocument " + documentId);
+        ensureConnected(documentId);
+        if (getConnectionNameFrom(documentId).equals(documentId)) {
+            throw new FileNotFoundException("Cannot delete a connection root");
+        }
         int res = sftp_session.rm(getRemotePath(documentId));
         if (res <0) {
             throw new FileNotFoundException(sftp_session.getLastError());
@@ -456,8 +893,10 @@ public class MyCloudProvider extends DocumentsProvider {
     public void removeDocument(String documentId, String parentDocumentId)
             throws FileNotFoundException {
         Log.v(TAG, "removeDocument " + documentId + " " + parentDocumentId);
+        if (!getParent(documentId).equals(parentDocumentId)) {
+            throw new FileNotFoundException("Document is not a child of the specified parent");
+        }
         deleteDocument(documentId);
-        notifyChange(parentDocumentId);
     }
     // END_INCLUDE(remove_document)
 
@@ -467,12 +906,25 @@ public class MyCloudProvider extends DocumentsProvider {
     public String copyDocument(String sourceDocumentId, String targetParentDocumentId)
             throws FileNotFoundException {
         Log.v(TAG, "copyDocument");
+        ensureConnected(sourceDocumentId);
+        validateDocumentId(targetParentDocumentId);
+        if (getConnectionNameFrom(sourceDocumentId)
+                .equals(getConnectionNameFrom(targetParentDocumentId)) == false) {
+            throw new FileNotFoundException("Copying between connections is not supported");
+        }
+        if (getConnectionNameFrom(sourceDocumentId).equals(sourceDocumentId)) {
+            throw new FileNotFoundException("Cannot copy a connection root");
+        }
+        if (isChildDocument(sourceDocumentId, targetParentDocumentId)) {
+            throw new FileNotFoundException("Cannot copy a directory into itself");
+        }
 
         int i = sourceDocumentId.lastIndexOf("/");
         if (i>0) {
             String newDocumentID = targetParentDocumentId + sourceDocumentId.substring(i);
-
-            int res = sftp_session.cp(getRemotePath(sourceDocumentId), getRemotePath(targetParentDocumentId));
+            String targetPath = getRemotePath(targetParentDocumentId)
+                    + "/" + sourceDocumentId.substring(i + 1);
+            int res = sftp_session.cp(getRemotePath(sourceDocumentId), targetPath);
             if (res <0) {
                 throw new FileNotFoundException(sftp_session.getLastError());
             }
@@ -493,6 +945,23 @@ public class MyCloudProvider extends DocumentsProvider {
     public String moveDocument(String sourceDocumentId, String sourceParentDocumentId,
                                String targetParentDocumentId) throws FileNotFoundException {
         Log.v(TAG, "moveDocument");
+        ensureConnected(sourceDocumentId);
+        validateDocumentId(sourceParentDocumentId);
+        validateDocumentId(targetParentDocumentId);
+        if (!getParent(sourceDocumentId).equals(sourceParentDocumentId)) {
+            throw new FileNotFoundException("Document is not a child of the specified source parent");
+        }
+        if (!getConnectionNameFrom(sourceDocumentId)
+                .equals(getConnectionNameFrom(targetParentDocumentId))) {
+            throw new FileNotFoundException("Moving between connections is not supported");
+        }
+        if (getConnectionNameFrom(sourceDocumentId).equals(sourceDocumentId)) {
+            throw new FileNotFoundException("Cannot move a connection root");
+        }
+        if (sourceDocumentId.equals(targetParentDocumentId)
+                || isChildDocument(sourceDocumentId, targetParentDocumentId)) {
+            throw new FileNotFoundException("Cannot move a directory into itself");
+        }
 
         String targetDocumentId = targetParentDocumentId +  sourceDocumentId.substring(sourceParentDocumentId.length());
 
@@ -512,8 +981,18 @@ public class MyCloudProvider extends DocumentsProvider {
 
     @Override
     public String getDocumentType(String documentId) throws FileNotFoundException {
+        validateDocumentId(documentId);
+        if (getConnectionNameFrom(documentId).equals(documentId)) {
+            return Document.MIME_TYPE_DIR;
+        }
+        ensureConnected(documentId);
         String filename = getFilename(documentId);
-        return getTypeForName(filename);
+        RemoteDocument document = parseRemoteDocument(
+                sftp_session.stat(getRemotePath(documentId)) + " " + filename);
+        if (document == null) {
+            throw new FileNotFoundException("Unable to read metadata for " + filename);
+        }
+        return document.mimeType;
     }
 
     /**
@@ -554,51 +1033,65 @@ public class MyCloudProvider extends DocumentsProvider {
      * @param parentId  the document ID representing the desired file (may be null if given file)
      * @param entry   the string with all the data of the docId)
      */
-    private void includeFile(MatrixCursor result, String parentId, String entry) {
-
-        String[] fields = entry.split(" ",4);
+    private RemoteDocument parseRemoteDocument(String entry) {
+        if (entry == null) {
+            return null;
+        }
+        String[] fields = entry.trim().split("\\s+", 4);
+        if (fields.length < 4) {
+            Log.w(TAG, "Ignoring malformed SFTP listing entry: " + entry);
+            return null;
+        }
         String permissions = fields[0];
-        long dateTime = Long.parseLong(fields[1]);
-        long filesize = Long.parseLong(fields[2]);
         String filename = fields[3];
+        if (filename.isEmpty() || ".".equals(filename) || "..".equals(filename)
+                || filename.indexOf('/') >= 0) {
+            return null;
+        }
 
-        //we assume all is writable is writable :)
+        final long dateTime;
+        final long filesize;
+        try {
+            dateTime = Long.parseLong(fields[1]);
+            filesize = Long.parseLong(fields[2]);
+            if (filesize < 0 || dateTime > Long.MAX_VALUE / 1000
+                    || dateTime < Long.MIN_VALUE / 1000) {
+                throw new NumberFormatException("Metadata value out of range");
+            }
+        } catch (NumberFormatException e) {
+            Log.w(TAG, "Ignoring SFTP entry with invalid metadata: " + entry, e);
+            return null;
+        }
 
         int flags = 0;
         String mimeType = "application/octet-stream";
         if (permissions.startsWith("d")) {
             mimeType = Document.MIME_TYPE_DIR;
             flags |= Document.FLAG_DIR_SUPPORTS_CREATE;
-        } else if (true) { //)(file.canWrite()) {
+        } else {
             flags |= Document.FLAG_SUPPORTS_WRITE;
             flags |= Document.FLAG_SUPPORTS_DELETE;
 
-            // Add SDK specific flags if appropriate
-            if (SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                flags |= Document.FLAG_SUPPORTS_RENAME;
-            }
+            flags |= Document.FLAG_SUPPORTS_RENAME;
             if (SDK_INT >= Build.VERSION_CODES.N) {
                 flags |= Document.FLAG_SUPPORTS_REMOVE;
                 flags |= Document.FLAG_SUPPORTS_MOVE;
                 flags |= Document.FLAG_SUPPORTS_COPY;
             }
-
             mimeType = getTypeForName(filename);
         }
+        return new RemoteDocument(filename, mimeType, filesize, dateTime * 1000, flags);
+    }
 
-        //if (mimeType.startsWith("image/")) {
-        //    // Allow the image to be represented by a thumbnail rather than an icon
-        //    flags |= Document.FLAG_SUPPORTS_THUMBNAIL;
-        //}
-
-        final MatrixCursor.RowBuilder row = result.newRow();
-        row.add(Document.COLUMN_DOCUMENT_ID, parentId +"/" + filename);
-        row.add(Document.COLUMN_DISPLAY_NAME, filename);
-        row.add(Document.COLUMN_SIZE, filesize);
-        row.add(Document.COLUMN_MIME_TYPE, mimeType);
-        row.add(Document.COLUMN_LAST_MODIFIED, dateTime* 1000);
-        row.add(Document.COLUMN_FLAGS, flags);
-        row.add(Document.COLUMN_ICON, R.drawable.ic_launcher);
+    private void includeFile(MatrixCursor result, String documentId, RemoteDocument document) {
+        MatrixCursor.RowBuilder row = result.newRow();
+        addColumn(result, row, Document.COLUMN_DOCUMENT_ID, documentId);
+        addColumn(result, row, Document.COLUMN_DISPLAY_NAME, document.filename);
+        addColumn(result, row, Document.COLUMN_SIZE, document.size);
+        addColumn(result, row, Document.COLUMN_MIME_TYPE, document.mimeType);
+        addColumn(result, row, Document.COLUMN_LAST_MODIFIED, document.lastModified);
+        addColumn(result, row, Document.COLUMN_FLAGS, document.flags);
+        addColumn(result, row, Document.COLUMN_ICON, R.drawable.ic_launcher);
     }
 
      /**

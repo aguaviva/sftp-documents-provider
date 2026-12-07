@@ -59,10 +59,10 @@ public class ActivityFormConnection extends FragmentActivity {
                 JsonToUI(helpers.loadConnectionString(connectionName));
             } catch (JSONException e) {
                 Toast.makeText(getBaseContext(),  "Can't parse connection settings", Toast.LENGTH_LONG ).show();
-                throw new RuntimeException(e);
+                finish();
             } catch (IOException e) {
                 Toast.makeText(getBaseContext(),  "Can't load connection name", Toast.LENGTH_LONG ).show();
-                throw new RuntimeException(e);
+                finish();
             }
         }
 
@@ -72,7 +72,7 @@ public class ActivityFormConnection extends FragmentActivity {
 
                 Intent myIntent = new Intent(ActivityFormConnection.this, ActivityTestConnection.class);
                 myIntent.putExtra("connection_name", connectionName);
-                startActivityForResult(myIntent, 0);
+                startActivity(myIntent);
             }
         });
 

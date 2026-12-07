@@ -72,16 +72,18 @@ public class ActivityTestConnection extends FragmentActivity {
         try {
             connection = helpers.loadConnection(connectionName);
         } catch (JSONException e) {
-            throw new RuntimeException(e);
+            logTerminal("Can't parse connection settings: " + e.getMessage() + "\n");
+            return;
         } catch (IOException e) {
-            throw new RuntimeException(e);
+            logTerminal("Can't load connection settings: " + e.getMessage() + "\n");
+            return;
         }
 
         logTerminal(String.format("Resolving %s\n", connection.hostname));
         try {
             connection.hostname = InetAddress.getByName(connection.hostname).getHostAddress();
         } catch (UnknownHostException e) {
-            logTerminal("Can't resolve\n");
+            logTerminal("Can't resolve host: " + e.getMessage() + "\n");
             return;
         }
         logTerminal(String.format("Resolved %s\n", connection.hostname));
@@ -92,7 +94,9 @@ public class ActivityTestConnection extends FragmentActivity {
 
             logTerminal(String.format("Fingerprint: %s\n", sftp.GetFingerprint()));
 
+            logTerminal("Authenticating as " + connection.username + " with the selected private key\n");
             if (sftp.Auth()) {
+                final boolean[] listingFailed = {false};
                 sftp.ls("/", new SFTP.onGetFileListener() {
                     @Override
                     public boolean listen(String file) {
@@ -104,15 +108,24 @@ public class ActivityTestConnection extends FragmentActivity {
                     public void done() {
 
                     }
+
+                    @Override
+                    public void failed(String message) {
+                        listingFailed[0] = true;
+                        logTerminal("SFTP directory listing failed: " + message + "\n");
+                    }
                 });
 
-                logTerminal("OK\n");
+                if (!listingFailed[0]) {
+                    logTerminal("Authentication and SFTP check succeeded\n");
+                }
             } else {
-                logTerminal(String.format("Can't authenticate, bad username or keys\n"));
+                logTerminal("Authentication/SFTP initialization failed: "
+                        + sftp.getLastError() + "\n");
             }
             sftp.Disconnect();
         } else {
-            logTerminal(String.format("Can't connect\n"));
+            logTerminal("Can't connect: " + sftp.getLastError() + "\n");
         }
     }
 }
